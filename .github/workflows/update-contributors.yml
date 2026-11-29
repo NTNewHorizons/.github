@@ -2,269 +2,245 @@ name: Update Contributors
 
 on:
   schedule:
-    # Run every day at 00:00 UTC
-    - cron: '0 0 * * *'
-  workflow_dispatch: # Allow manual triggering
+    - cron: '0 0 * * *' # every day at 00:00 UTC
+  workflow_dispatch:
+
+# Never run two updates at the same time (they would race on git push).
+concurrency:
+  group: update-contributors
+  cancel-in-progress: false
+
+# GITHUB_TOKEN is not used: all API calls and pushes go through the UNIVERSAL_FINE PAT.
+permissions:
+  contents: read
 
 jobs:
-  update-all-contributors:
+  update:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    timeout-minutes: 15
+
     steps:
-      # Step 1: Checkout all repositories
-      - name: Checkout .github repository
+      - name: Checkout .github
         uses: actions/checkout@v4
         with:
           token: ${{ secrets.UNIVERSAL_FINE }}
           path: github-repo
 
-      - name: Checkout NTNH repository
+      - name: Checkout NTNH
         uses: actions/checkout@v4
         with:
           repository: NTNewHorizons/NTNH
           token: ${{ secrets.UNIVERSAL_FINE }}
           path: ntnh-repo
 
-      - name: Checkout NTNH-Translations repository
+      - name: Checkout NTNH-Translations
         uses: actions/checkout@v4
         with:
           repository: NTNewHorizons/NTNH-Translations
           token: ${{ secrets.UNIVERSAL_FINE }}
           path: translations-repo
 
-      # Step 2: Set up environment
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
+      # Crowdin is queried once into a scratch file; the next step copies
+      # the resulting table into every README that needs it.
+      - name: Prepare Crowdin scratch file
+        run: |
+          printf '%s\n%s\n' \
+            '<!-- CROWDIN_CONTRIBUTORS_START -->' \
+            '<!-- CROWDIN_CONTRIBUTORS_END -->' > crowdin-table.md
 
-      # Step 3: Update GitHub code contributors
-      - name: Fetch all code contributors
-        id: fetch-contributors
+      - name: Generate Crowdin contributors table
+        uses: andrii-bodnar/action-crowdin-contributors@v3
+        with:
+          contributors_per_line: 7
+          max_contributors: 50
+          image_size: 50
+          min_words_contributed: 10
+          include_languages: false
+          placeholder_start: '<!-- CROWDIN_CONTRIBUTORS_START -->'
+          placeholder_end: '<!-- CROWDIN_CONTRIBUTORS_END -->'
+          files: crowdin-table.md
+        env:
+          CROWDIN_PROJECT_ID: ${{ secrets.CROWDIN_PROJECT_ID }}
+          CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
+
+      - name: Update README files
         uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.UNIVERSAL_FINE }}
           script: |
-            const org = 'NTNewHorizons';
-            
-            // Fetch all repositories in the organization
-            const { data: repos } = await github.rest.repos.listForOrg({
-              org: org,
-              type: 'public',
-              per_page: 100
-            });
-            
-            console.log(`Found ${repos.length} repositories in ${org}`);
-            
-            // Collect all contributors from non-forked repos only
-            const contributorMap = new Map();
-            let processedRepos = 0;
-            let skippedForks = 0;
-            
-            for (const repo of repos) {
-              // Skip forked repositories
-              if (repo.fork) {
-                console.log(`Skipping forked repository: ${repo.name}`);
-                skippedForks++;
+            const fs = require('fs');
+
+            const ORG = 'NTNewHorizons';
+            const PER_ROW = 7;
+            const AVATAR_SIZE = 50;
+            const CROWDIN_SCRATCH = 'crowdin-table.md';
+
+            const MARKERS = {
+              code:    ['<!-- CONTRIBUTORS_START -->', '<!-- CONTRIBUTORS_END -->'],
+              crowdin: ['<!-- CROWDIN_CONTRIBUTORS_START -->', '<!-- CROWDIN_CONTRIBUTORS_END -->'],
+            };
+
+            // Which sections go into which README.
+            const TARGETS = [
+              { file: 'github-repo/profile/README.md', sections: ['code', 'crowdin'] },
+              { file: 'ntnh-repo/README.md',           sections: ['code', 'crowdin'] },
+              { file: 'translations-repo/README.md',   sections: ['crowdin'] },
+            ];
+
+            // ---------- Marker helpers ----------
+
+            /** Returns the [from, to) range between the markers, or null. */
+            function findSection(text, [start, end]) {
+              const s = text.indexOf(start);
+              if (s === -1) return null;
+              const e = text.indexOf(end, s + start.length);
+              if (e === -1) return null;
+              return { from: s + start.length, to: e };
+            }
+
+            function replaceSection(text, markers, inner) {
+              const range = findSection(text, markers);
+              if (!range) return null;
+              return text.slice(0, range.from) + '\n' + inner + text.slice(range.to);
+            }
+
+            function centered(title, body) {
+              return `<div align="center">\n\n<h2>${title}</h2>\n\n${body}\n\n</div>\n`;
+            }
+
+            /**
+             * Lays cells out PER_ROW per line. HTML tables always fill the last
+             * row from the left, so an incomplete last row goes into its own
+             * small table, which <div align="center"> then centers.
+             */
+            function renderGrid(cells) {
+              const table = list => {
+                const rows = [];
+                for (let i = 0; i < list.length; i += PER_ROW) {
+                  rows.push(`<tr>\n${list.slice(i, i + PER_ROW).join('\n')}\n</tr>`);
+                }
+                return `<table>\n${rows.join('\n')}\n</table>`;
+              };
+
+              const fullCount = cells.length - (cells.length % PER_ROW);
+              const parts = [];
+              if (fullCount > 0) parts.push(table(cells.slice(0, fullCount)));
+              if (fullCount < cells.length) parts.push(table(cells.slice(fullCount)));
+              return parts.join('\n\n');
+            }
+
+            // ---------- Code contributors ----------
+
+            async function fetchCodeContributors() {
+              const repos = await github.paginate(github.rest.repos.listForOrg, {
+                org: ORG, type: 'public', per_page: 100,
+              });
+              const sources = repos.filter(repo => !repo.fork);
+              core.info(`Found ${repos.length} repos, using ${sources.length} (forks skipped)`);
+
+              const totals = new Map();
+              for (const repo of sources) {
+                let contributors;
+                try {
+                  contributors = await github.paginate(github.rest.repos.listContributors, {
+                    owner: ORG, repo: repo.name, per_page: 100,
+                  });
+                } catch (error) {
+                  core.warning(`Skipping ${repo.name}: ${error.message}`);
+                  continue;
+                }
+
+                // Empty repositories return no body at all.
+                for (const c of Array.isArray(contributors) ? contributors : []) {
+                  if (c.type !== 'User') continue; // drop bots
+                  const entry = totals.get(c.login)
+                    ?? { login: c.login, avatar: c.avatar_url, url: c.html_url, contributions: 0 };
+                  entry.contributions += c.contributions;
+                  totals.set(c.login, entry);
+                }
+                core.info(`${repo.name}: ${contributors?.length ?? 0} contributors`);
+              }
+
+              // Stable order (ties by name) so the README does not churn between runs.
+              return [...totals.values()].sort((a, b) =>
+                b.contributions - a.contributions || a.login.localeCompare(b.login));
+            }
+
+            function renderCodeTable(contributors) {
+              const cell = c =>
+                `<td align="center">` +
+                `<a href="${c.url}"><img src="${c.avatar}" width="${AVATAR_SIZE}" alt="${c.login}"/></a><br/>` +
+                `<sub><b>${c.login}</b></sub><br/>` +
+                `<span>${c.contributions} 🏆</span>` +
+                `</td>`;
+
+              return centered('🌟 Our Amazing Contributors 🌟', renderGrid(contributors.map(cell)));
+            }
+
+            // ---------- Crowdin contributors ----------
+
+            function readCrowdinTable() {
+              const text = fs.readFileSync(CROWDIN_SCRATCH, 'utf8');
+              const range = findSection(text, MARKERS.crowdin);
+              const table = range ? text.slice(range.from, range.to).trim() : '';
+              if (!table) {
+                core.warning('Crowdin action produced an empty table, Crowdin sections left unchanged');
+                return null;
+              }
+              // Re-layout the action's cells with the same grid as the code table.
+              const cells = table.match(/<td\b[\s\S]*?<\/td>/g);
+              if (!cells) {
+                core.warning('Could not find <td> cells in the Crowdin table, using it as is');
+                return centered('🌟 Our Wonderful Translation Contributors 🌟', table);
+              }
+              return centered('🌟 Our Wonderful Translation Contributors 🌟', renderGrid(cells));
+            }
+
+            // ---------- Main ----------
+
+            const contributors = await fetchCodeContributors();
+            core.info(`Total unique code contributors: ${contributors.length}`);
+
+            const content = {
+              code: renderCodeTable(contributors),
+              crowdin: readCrowdinTable(),
+            };
+
+            for (const { file, sections } of TARGETS) {
+              if (!fs.existsSync(file)) {
+                core.warning(`${file} not found, skipped`);
                 continue;
               }
-              
-              try {
-                const { data: contributors } = await github.rest.repos.listContributors({
-                  owner: org,
-                  repo: repo.name,
-                  per_page: 100
-                });
-                
-                for (const contributor of contributors) {
-                  if (contributor.type === 'User') {
-                    if (contributorMap.has(contributor.login)) {
-                      contributorMap.get(contributor.login).contributions += contributor.contributions;
-                    } else {
-                      contributorMap.set(contributor.login, {
-                        login: contributor.login,
-                        avatar_url: contributor.avatar_url,
-                        html_url: contributor.html_url,
-                        contributions: contributor.contributions
-                      });
-                    }
-                  }
+
+              let text = fs.readFileSync(file, 'utf8');
+              for (const section of sections) {
+                if (content[section] === null) continue;
+                const updated = replaceSection(text, MARKERS[section], content[section]);
+                if (updated === null) {
+                  core.warning(`${file}: "${section}" markers not found`);
+                  continue;
                 }
-                
-                console.log(`Fetched ${contributors.length} contributors from ${repo.name}`);
-                processedRepos++;
-              } catch (error) {
-                console.log(`Error fetching contributors for ${repo.name}: ${error.message}`);
+                text = updated;
               }
+              fs.writeFileSync(file, text);
+              core.info(`Updated ${file}`);
             }
-            
-            console.log(`\nProcessed ${processedRepos} repositories, skipped ${skippedForks} forks`);
-            
-            // Sort by contributions (descending)
-            const sortedContributors = Array.from(contributorMap.values())
-              .sort((a, b) => b.contributions - a.contributions);
-            
-            console.log(`Total unique contributors: ${sortedContributors.length}`);
-            
-             // Generate HTML table (7 per row, no height attr to avoid GitHub display:block inject)
-             const contributorsPerRow = 7;
-             const tableRows = [];
-             
-             for (let i = 0; i < sortedContributors.length; i += contributorsPerRow) {
-               const rowContributors = sortedContributors.slice(i, i + contributorsPerRow);
-               const cells = rowContributors.map(c => 
-                 `<td align="center"><a href="${c.html_url}"><img src="${c.avatar_url}" width="50" alt="${c.login}" style="border-radius:50%;margin:5px;"/></a><br/><sub><b>${c.login}</b></sub><br/><span>${c.contributions} 🏆</span></td>`
-               ).join('\n');
-               tableRows.push(`<tr>${cells}</tr>`);
-             }
-             
-             const html = `<div align="center">\n\n<h2 style="text-align:center">🌟 Our Amazing Contributors 🌟</h2>\n\n<table>${tableRows.join('\n')}</table>\n\n</div>\n`;
-            
-            // Read and update README files
-            const fs = require('fs');
-            
-            const readmePaths = [
-              'github-repo/profile/README.md',
-              'ntnh-repo/README.md'
-            ];
-            
-            for (const readmePath of readmePaths) {
-              try {
-                let readmeContent = fs.readFileSync(readmePath, 'utf8');
-                
-                // Replace content between markers
-                const startMarker = '<!-- CONTRIBUTORS_START -->';
-                const endMarker = '<!-- CONTRIBUTORS_END -->';
-                const startIndex = readmeContent.indexOf(startMarker);
-                const endIndex = readmeContent.indexOf(endMarker);
-                
-                if (startIndex !== -1 && endIndex !== -1) {
-                  const before = readmeContent.substring(0, startIndex + startMarker.length);
-                  const after = readmeContent.substring(endIndex);
-                  readmeContent = before + '\n' + html + after;
-                  fs.writeFileSync(readmePath, readmeContent);
-                  console.log(`Successfully updated ${readmePath} with contributors`);
-                } else {
-                  console.log(`Could not find contributor markers in ${readmePath}`);
-                }
-              } catch (error) {
-                console.log(`File ${readmePath} not found or error: ${error.message}`);
-              }
-            }
-            
-            return { count: sortedContributors.length };
 
-      # Step 4: Generate Crowdin contributors table for .github
-      - name: Generate Crowdin Contributors for .github
-        uses: andrii-bodnar/action-crowdin-contributors@v3
-        with:
-          contributors_per_line: 7
-          max_contributors: 50
-          image_size: 50
-          min_words_contributed: 10
-          include_languages: false
-          placeholder_start: '<!-- CROWDIN_CONTRIBUTORS_START -->'
-          placeholder_end: '<!-- CROWDIN_CONTRIBUTORS_END -->'
-          files: 'github-repo/profile/README.md'
+      - name: Commit and push changes
         env:
-          CROWDIN_PROJECT_ID: ${{ secrets.CROWDIN_PROJECT_ID }}
-          CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
-
-      - name: Wrap Crowdin table in .github with centered div
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          GIT_COMMITTER_NAME: github-actions[bot]
+          GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
         run: |
-          perl -i -pe '
-            BEGIN { $/ = undef; }
-            s/<!-- CROWDIN_CONTRIBUTORS_START -->\n(.*?)<!-- CROWDIN_CONTRIBUTORS_END -->/<!-- CROWDIN_CONTRIBUTORS_START -->\n<div align="center">\n  <h2>🌟 Our Wonderful Translation Contributors 🌟<\/h2>\n  \n$1<\/div>\n<!-- CROWDIN_CONTRIBUTORS_END -->/gs
-          ' github-repo/profile/README.md
-
-      # Step 5: Generate Crowdin contributors table for NTNH
-      - name: Generate Crowdin Contributors for NTNH
-        uses: andrii-bodnar/action-crowdin-contributors@v3
-        with:
-          contributors_per_line: 7
-          max_contributors: 50
-          image_size: 50
-          min_words_contributed: 10
-          include_languages: false
-          placeholder_start: '<!-- CROWDIN_CONTRIBUTORS_START -->'
-          placeholder_end: '<!-- CROWDIN_CONTRIBUTORS_END -->'
-          files: 'ntnh-repo/README.md'
-        env:
-          CROWDIN_PROJECT_ID: ${{ secrets.CROWDIN_PROJECT_ID }}
-          CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
-
-      - name: Wrap Crowdin table in NTNH with centered div
-        run: |
-          perl -i -pe '
-            BEGIN { $/ = undef; }
-            s/<!-- CROWDIN_CONTRIBUTORS_START -->\n(.*?)<!-- CROWDIN_CONTRIBUTORS_END -->/<!-- CROWDIN_CONTRIBUTORS_START -->\n<div align="center">\n  <h2>🌟 Our Wonderful Translation Contributors 🌟<\/h2>\n  \n$1<\/div>\n<!-- CROWDIN_CONTRIBUTORS_END -->/gs
-          ' ntnh-repo/README.md
-
-      # Step 6: Generate Crowdin contributors table for Translations
-      - name: Generate Crowdin Contributors for Translations
-        uses: andrii-bodnar/action-crowdin-contributors@v3
-        with:
-          contributors_per_line: 7
-          max_contributors: 50
-          image_size: 50
-          min_words_contributed: 10
-          include_languages: false
-          placeholder_start: '<!-- CROWDIN_CONTRIBUTORS_START -->'
-          placeholder_end: '<!-- CROWDIN_CONTRIBUTORS_END -->'
-          files: 'translations-repo/README.md'
-        env:
-          CROWDIN_PROJECT_ID: ${{ secrets.CROWDIN_PROJECT_ID }}
-          CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
-
-      - name: Wrap Crowdin table in Translations with centered div
-        run: |
-          perl -i -pe '
-            BEGIN { $/ = undef; }
-            s/<!-- CROWDIN_CONTRIBUTORS_START -->\n(.*?)<!-- CROWDIN_CONTRIBUTORS_END -->/<!-- CROWDIN_CONTRIBUTORS_START -->\n<div align="center">\n  <h2>🌟 Our Wonderful Translation Contributors 🌟<\/h2>\n  \n$1<\/div>\n<!-- CROWDIN_CONTRIBUTORS_END -->/gs
-          ' translations-repo/README.md
-
-      # Step 7: Commit and push all changes to .github repository
-      - name: Commit and push .github repository
-        run: |
-          cd github-repo
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
-          git add profile/README.md || true
-          
-          if git diff --staged --quiet; then
-            echo "No changes to commit in .github repo"
-          else
-            git commit -m "🤖 Auto-update contributors list"
-            git push
-          fi
-
-      # Step 8: Commit and push all changes to NTNH repository
-      - name: Commit and push NTNH repository
-        run: |
-          cd ntnh-repo
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
-          git add README.md || true
-          
-          if git diff --staged --quiet; then
-            echo "No changes to commit in NTNH repo"
-          else
-            git commit -m "🤖 Auto-update contributors list"
-            git push
-          fi
-
-      # Step 9: Commit and push all changes to NTNH-Translations repository
-      - name: Commit and push NTNH-Translations repository
-        run: |
-          cd translations-repo
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
-          git add README.md || true
-          
-          if git diff --staged --quiet; then
-            echo "No changes to commit in NTNH-Translations repo"
-          else
-            git commit -m "🤖 Auto-update contributors list"
-            git push
-          fi
+          for repo in github-repo ntnh-repo translations-repo; do
+            echo "::group::$repo"
+            git -C "$repo" add --update
+            if git -C "$repo" diff --cached --quiet; then
+              echo "No changes"
+            else
+              git -C "$repo" commit -m "🤖 Auto-update contributors list"
+              git -C "$repo" push
+            fi
+            echo "::endgroup::"
+          done
