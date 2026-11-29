@@ -52,7 +52,7 @@ jobs:
         uses: andrii-bodnar/action-crowdin-contributors@v3
         with:
           contributors_per_line: 7
-          max_contributors: 50
+          max_contributors: 52 # 50 shown after excluding the 2 accounts below
           image_size: 50
           min_words_contributed: 10
           include_languages: false
@@ -74,6 +74,9 @@ jobs:
             const PER_ROW = 7;
             const AVATAR_SIZE = 50;
             const CROWDIN_SCRATCH = 'crowdin-table.md';
+
+            // Crowdin usernames to hide from the translation contributors table.
+            const CROWDIN_EXCLUDE = ['Bufka2011', 'BufkaSecond'];
 
             const MARKERS = {
               code:    ['<!-- CONTRIBUTORS_START -->', '<!-- CONTRIBUTORS_END -->'],
@@ -188,11 +191,17 @@ jobs:
                 return null;
               }
               // Re-layout the action's cells with the same grid as the code table.
-              const cells = table.match(/<td\b[\s\S]*?<\/td>/g);
-              if (!cells) {
+              const allCells = table.match(/<td\b[\s\S]*?<\/td>/g);
+              if (!allCells) {
                 core.warning('Could not find <td> cells in the Crowdin table, using it as is');
                 return centered('🌟 Our Wonderful Translation Contributors 🌟', table);
               }
+
+              // A cell is excluded if its visible text contains an excluded username
+              // as a whole word ("Bufka2011" or "Name (Bufka2011)").
+              const excluded = new RegExp(`(^|[^\\w.-])(${CROWDIN_EXCLUDE.join('|')})($|[^\\w.-])`, 'i');
+              const cells = allCells.filter(cell => !excluded.test(cell.replace(/<[^>]*>/g, ' ')));
+              core.info(`Crowdin: ${allCells.length} contributors, ${allCells.length - cells.length} excluded`);
               return centered('🌟 Our Wonderful Translation Contributors 🌟', renderGrid(cells));
             }
 
